@@ -1201,6 +1201,7 @@
       let cameraStream = null;
       let handRAF = 0;
       let handBusy = false;
+      let handFrameErrors = 0;
       let lastHandSent = 0;
       let previousHand = null;
       let previousTwoHands = null;
@@ -1261,9 +1262,16 @@
         return window.THREE;
       }
 
+      let handsBase = "https://fastly.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/";
+
       async function ensureHands() {
         if (window.Hands) return window.Hands;
-        await loadScript(["https://fastly.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"]);
+        try {
+          await loadScript([handsBase + "hands.js"]);
+        } catch (error) {
+          handsBase = "https://unpkg.com/@mediapipe/hands@0.4.1675469240/";
+          await loadScript([handsBase + "hands.js"]);
+        }
         if (!window.Hands) throw new Error("手势识别组件不可用");
         return window.Hands;
       }
@@ -2868,13 +2876,62 @@
           lastHandSent = timestamp;
           try {
             await hands.send({ image: video });
+            handFrameErrors = 0;
           } catch (error) {
-            console.warn("Hand tracking frame skipped:", error);
+            handFrameErrors += 1;
+            if (handFrameErrors === 24) {
+              console.warn("Hand tracking keeps failing:", error);
+              showToast("手势识别运行异常，请先关闭手势再重新开启", 4200);
+            }
           } finally {
             handBusy = false;
           }
         }
-        if (state.cameraActive) handRAF = requestAnimationFrame(handLoop);
+        if (state.cameraActive) {
+          if (!state.handPresent && timestamp - lastHandSeen > 8000) {
+            gestureLabel.textContent = "把手掌放进画面（光线充足、距离一臂左右）";
+          }
+          handRAF = requestAnimationFrame(handLoop);
+        }
+      }
+
+      function setGestureStatus(text) {
+        if (gestureLabel) gestureLabel.textContent = text;
+      }
+
+      async function loadHandModel(instance) {
+        const started = performance.now();
+        const base = "正在加载手势模型（首次约 10MB）";
+        setGestureStatus(base);
+        const ticker = setInterval(() => {
+          const sec = Math.round((performance.now() - started) / 1000);
+          setGestureStatus(base + " · " + sec + "s");
+        }, 500);
+        try {
+          if (typeof instance.initialize === "function") {
+            let timer;
+            const timeout = new Promise((resolve, reject) => {
+              timer = setTimeout(() => reject(new Error("MODEL_TIMEOUT")), 150000);
+            });
+            try {
+              await Promise.race([instance.initialize(), timeout]);
+            } finally {
+              clearTimeout(timer);
+            }
+          }
+          // 不管 initialize 是否提前 resolve，都用一张空白图跑一帧，
+          // 确保 wasm / 模型文件真的下载完，避免一直停在「寻找手掌」
+          const warm = document.createElement("canvas");
+          warm.width = 96;
+          warm.height = 96;
+          const ctx = warm.getContext("2d");
+          ctx.fillStyle = "#101010";
+          ctx.fillRect(0, 0, 96, 96);
+          setGestureStatus("正在准备手势模型…");
+          await instance.send({ image: warm });
+        } finally {
+          clearInterval(ticker);
+        }
       }
 
       async function startCamera() {
@@ -2894,31 +2951,36 @@
           cameraStream = stream;
           if (!hands) {
             hands = new HandsConstructor({
-              locateFile: (file) => `https://fastly.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`
+              locateFile: (file) => handsBase + file
             });
             hands.setOptions({
               maxNumHands: 2,
               modelComplexity: 0,
               selfieMode: false,
-              minDetectionConfidence: 0.6,
-              minTrackingConfidence: 0.58
+              minDetectionConfidence: 0.55,
+              minTrackingConfidence: 0.55
             });
             hands.onResults(onHandResults);
           }
           video.srcObject = cameraStream;
           await video.play();
-          state.cameraActive = true;
-          previousHand = null;
-          previousTwoHands = null;
-          prayerActive = false;
           cameraPanel.hidden = false;
           cameraButton.classList.add("active");
           cameraButton.setAttribute("aria-pressed", "true");
           cameraButtonText.textContent = "关闭手势";
+          setGestureStatus("正在加载手势模型…");
+          await loadHandModel(hands);
+          state.cameraActive = true;
+          handFrameErrors = 0;
+          lastHandSeen = performance.now();
+          previousHand = null;
+          previousTwoHands = null;
+          prayerActive = false;
+          setGestureStatus("把手掌放进画面");
           $("renderStatus").classList.add("connected");
           $("renderStatusText").textContent = "手势已连接";
           $("controlHint").textContent = "张手旋转 · 捏合/双手缩放 · OK散开 · 比3开照片";
-          showToast("比1暂停旋转，比3打开照片，比4切换下一张，双手合十复位", 4100);
+          showToast("手势准备好了：张开手掌旋转，比 1 暂停，比 3 看照片", 3600);
           handRAF = requestAnimationFrame(handLoop);
         } catch (error) {
           console.error("Camera startup failed:", error);
@@ -2927,12 +2989,19 @@
             cameraStream = null;
           }
           if (streamPromise) streamPromise.then((stream) => stream.getTracks().forEach((track) => track.stop())).catch(() => {});
+          const timedOut = error && error.message === "MODEL_TIMEOUT";
           const message = error && error.name === "NotAllowedError"
             ? "摄像头权限未开启，请在浏览器地址栏中允许后再试"
             : error && error.name === "NotFoundError"
               ? "没有检测到可用摄像头，仍可用鼠标或触屏互动"
-              : "手势组件暂时无法启动，请检查网络后再试";
-          showToast(message, 4800);
+              : timedOut
+                ? "手势模型下载超时（首次约 10MB）。换成 Wi-Fi 再点一次「开启手势」"
+                : "手势模型加载失败，可能是网络拦住了 jsDelivr，换网络后重试";
+          showToast(message, 5200);
+          setGestureStatus("手势未启动");
+          cameraPanel.hidden = true;
+          cameraButton.classList.remove("active");
+          cameraButton.setAttribute("aria-pressed", "false");
           cameraButtonText.textContent = "开启手势";
         } finally {
           cameraButton.disabled = false;
